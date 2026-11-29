@@ -868,8 +868,7 @@ pub fn int_status<L: BmiLink>(l: L) -> ?Int [hw]
 
 // The level of the interrupt line the wiring names, or -1.
 pub fn irq_level_of<G: GpioOut>(gpio: G, w: DeviceWiring) -> Int [hw]
-    let Some(irq) = w.irq else return -1
-    gpio.get(irq)
+    dev_bus.wiring_irq_level(gpio, w)
 
 // ── The FIFO ─────────────────────────────────────────────────────────
 

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.1 — 2026-11-29
+
+The package asks for devices-nv ^0.4.1, which holds the interrupt-level read that the package wrote for itself.
+
+### Changed
+
+- `irq_level_of` reads the line with `dev_bus.wiring_irq_level`.  No signature and no answer changed.
+- The package keeps `BmiLink` and its own `reg_get`, `reg_set` and `reg_modify`: the link writes a run of bytes with `link_write`, and `reg_set` waits 450 microseconds after each write, which devices-nv's `RegPort.write_reg` does not, so `RegPort` does not apply.
+- Image size of `examples/imu_reader.nv`, flash total, before and after: 26,228 bytes on nrf52840-dk, 27,692 on nrf54lm20-dk and 22,052 on nrf52-qemu, equal in each.
+
 ## 0.2.0 — 2026-11-23
 
 The package asks for embedded-hal-nv ^0.4.0 (was ^0.3.2) and devices-nv ^0.4.0 (was ^0.3.2), the minor of both trait packages that the other drivers and the board packages ask for, so one version of each serves a program that takes this package beside any of them.  Under the older ranges, a program that named this package and a driver on 0.4 stopped with "no version of 'embedded-hal-nv' satisfies every requirement".
