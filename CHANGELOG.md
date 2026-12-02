@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.3.0 — 2026-12-02
+
+The register reads and writes are devices-nv's `RegPort`, and `BmiLink` is smaller by the two methods that carried them.  The release depends on devices-nv 0.4.1, as 0.2.1 does.
+
+### Breaking
+
+- **`BmiLink` has the supertrait `RegPort` and no longer declares `link_read` and `link_write`.**  A type that implements `BmiLink` for a bus of its own moves them into an `impl RegPort`: `link_read` is `read_regs`, `link_write` is `write_regs`, and `write_reg`, which writes one register, is new.  *Migration:* with `use dev_bus.{ RegPort }`,
+
+  ```novo
+  impl RegPort for MyLink
+      fn read_regs(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
+          ...
+      fn write_reg(self, reg: Int, v: Int) -> Bool [hw]
+          ...
+      fn write_regs(self, reg: Int, src: DevBytes) -> Bool [hw]
+          ...
+
+  impl BmiLink for MyLink
+      ...                      // link_wait, link_wake and link_chunk stay where they are
+  ```
+
+  `write_reg` builds a one-byte `DevBytes` and calls `write_regs`.  The package's own `Bmi270Link` is migrated.  A caller that holds one is unaffected.
+
+### Deprecated
+
+- `reg_get` is a one-line function over `RegPort.read_reg`.  It warns W1001 at a call with the replacement named, and is removed in the next release.  `BmiLink` itself is the driver's trait and stays.
+
+### Changed
+
+- The driver reads registers with `RegPort`'s `read_reg` and `read_regs`, and writes them with `write_regs`.  `reg_set` and `reg_modify` stay: `reg_set` waits the 450 us the part needs between writes, and `reg_modify` answers the byte it wrote, which `RegPort.update_reg` does not.
+- The 16-bit words of the sample, temperature and FIFO reads are `bytes.read_u16_le`, in place of the private `word_le`, 3 lines.  No signature and no answer changed.
+- Image size of `examples/imu_reader.nv`, flash total, before and after: 25,908 and 25,900 bytes on nrf52840-dk, 27,300 on nrf54lm20-dk and 21,732 on nrf52-qemu, equal on the last two.
+- The suite gains a test of the deprecated function, and the two link doubles implement `RegPort`.
+
 ## 0.2.1 — 2026-11-29
 
 The package asks for devices-nv ^0.4.1, which holds the interrupt-level read that the package wrote for itself.

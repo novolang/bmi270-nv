@@ -139,9 +139,10 @@ part on SPI, as the board's device table builds them:
 
 and reads it as `bsp.board.imu()`. The two types are one driver with a
 different bus handle. A program that holds its own bus, or a test with a
-double of the part, implements `BmiLink` over the bus (four methods and
-the chunk length) and calls the module's functions, which take the link as
-their first argument. The functions `i2c_read`, `i2c_write`, `spi_read`,
+double of the part, implements devices-nv's `RegPort` (`read_regs`,
+`write_reg` and `write_regs`) and `BmiLink` over the bus (the wait, the wake
+and the chunk length) and calls the module's functions, which take the link
+as their first argument.  A register read is `link.read_reg(reg)`. The functions `i2c_read`, `i2c_write`, `spi_read`,
 `spi_write` and `spi_wake` are the transports a link calls.
 
 | Method of `Bmi270` and `Bmi270Spi` | What it does |
@@ -247,7 +248,7 @@ packages it depends on.
   no-motion, significant motion, the activity and wrist-gesture
   recognition. They are configured through the feature pages and are NOT
   IMPLEMENTED; `FEAT_PAGE` and the feature registers are reachable
-  through `reg_get` and `reg_set`.
+  through `RegPort.read_reg` and `reg_set`.
 - The component retrimming of the gyroscope (CRT) and the fast offset
   compensation. NOT IMPLEMENTED.
 - The FIFO in header mode, and the gyroscope's own FIFO read. The FIFO is

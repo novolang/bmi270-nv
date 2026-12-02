@@ -47,7 +47,7 @@
 // site.
 
 use embedded_hal.{ BoardI2c, BoardSpi, BoardGpio, BoardTimer, I2cBus, SpiBus, GpioOut }
-use dev_bus.{ DeviceWiring, DevBytes }
+use dev_bus.{ DeviceWiring, DevBytes, RegPort }
 use dev_accel.{ AccelMilliG, AccelRange, Accelerometer }
 use dev_gyro.{ GyroMilliDps, GyroRange, Gyroscope }
 use dev_imu.{ ImuSample, Imu }
@@ -305,18 +305,16 @@ pub fn gyr_range_of(code: Int) -> GyroRange
 
 // ── The link: how register bytes reach the part ──────────────────────
 
-// What the driver needs of the wire: read `n` register bytes into `dst`,
-// write them, wait, and bring the interface up.  A register read is
-// `n` bytes at the register `reg` (the address advances, except at
-// FIFO_DATA and INIT_DATA, which trap it).  Two links exist, over I2C
-// and over SPI, and a test may write a third over a double.
-pub trait BmiLink
-    // Reads `n` bytes from `reg` into `dst`; answers whether the part
-    // answered.  `dst` is emptied first.  At most 31 bytes.
-    fn link_read(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
-    // Writes the bytes of `src` from `reg`; answers whether the part
-    // took them.
-    fn link_write(self, reg: Int, src: DevBytes) -> Bool [hw]
+// What the driver needs of the wire.  The register bytes are devices-nv's
+// `RegPort`: `read_regs` reads `n` bytes from `reg` into `dst`, emptied
+// first, at most 31 bytes, and answers whether the part answered;
+// `write_reg` writes one register and `write_regs` writes the bytes of
+// `src` from `reg`, each answering whether the part took them.  A register
+// read is `n` bytes at the register `reg` (the address advances, except at
+// FIFO_DATA and INIT_DATA, which trap it).  The link also waits, and
+// brings the interface up.  Two links exist, over I2C and over SPI, and a
+// test may write a third over a double.
+pub trait BmiLink: RegPort
     // Waits `us` microseconds.
     fn link_wait(self, us: Int) [hw]
     // On SPI, reads CHIP_ID once and discards it (section 6.3); on I2C
@@ -383,17 +381,23 @@ struct Bmi270Link
     timer: BoardTimer
     w: DeviceWiring
 
-impl BmiLink for Bmi270Link
-    fn link_read(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
+impl RegPort for Bmi270Link
+    fn read_regs(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
         if dev_bus.wiring_is_spi(self.w)
             return spi_read(self.spi, self.gpio, self.w, reg, n, var dst)
         i2c_read(self.i2c, self.w, reg, n, var dst)
 
-    fn link_write(self, reg: Int, src: DevBytes) -> Bool [hw]
+    fn write_reg(self, reg: Int, v: Int) -> Bool [hw]
+        var b: DevBytes = Vec.new()
+        let _ = b.push((v & 0xFF) as u8)
+        self.write_regs(reg, b)
+
+    fn write_regs(self, reg: Int, src: DevBytes) -> Bool [hw]
         if dev_bus.wiring_is_spi(self.w)
             return spi_write(self.spi, self.gpio, self.w, reg, src)
         i2c_write(self.i2c, self.w, reg, src)
 
+impl BmiLink for Bmi270Link
     fn link_wait(self, us: Int) [hw]
         self.timer.delay_us(us)
 
@@ -409,11 +413,9 @@ impl BmiLink for Bmi270Link
 // ── Register access, over any link ───────────────────────────────────
 
 // One register's byte, or `None`.
-pub fn reg_get<L: BmiLink>(l: L, reg: Int) -> ?Int [hw]
-    var b: DevBytes = Vec.new()
-    if not l.link_read(reg, 1, var b)
-        return None
-    Some(b[0] as Int)
+pub @deprecated(since = "0.3.0", replace_with = "RegPort.read_reg")
+fn reg_get<L: BmiLink>(l: L, reg: Int) -> ?Int [hw]
+    l.read_reg(reg)
 
 // Writes one register and waits for the next write to be accepted.
 //
@@ -425,24 +427,18 @@ pub fn reg_get<L: BmiLink>(l: L, reg: Int) -> ?Int [hw]
 // safe in both, and uses the short one only in the configuration upload,
 // where the sequence has turned advanced power save off itself.
 pub fn reg_set<L: BmiLink>(l: L, reg: Int, v: Int) -> Bool [hw]
-    var b: DevBytes = Vec.new()
-    let _ = b.push((v & 0xFF) as u8)
-    let ok = l.link_write(reg, b)
+    let ok = l.write_reg(reg, v)
     l.link_wait(WRITE_GAP_US)
     ok
 
 // Reads a register, clears the bits of `clear`, sets those of `set` and
 // writes it back.  Answers the byte written, or -1.
 pub fn reg_modify<L: BmiLink>(l: L, reg: Int, clear: Int, set: Int) -> Int [hw]
-    let Some(old) = reg_get(l, reg) else return -1
+    let Some(old) = l.read_reg(reg) else return -1
     let next = (old & (0xFF ^ clear)) | set
     if reg_set(l, reg, next)
         return next
     -1
-
-// A little-endian 16-bit word of `b` at `i`.
-fn word_le(b: DevBytes, i: Int) -> Int
-    b[i] as Int | (b[i + 1] as Int << 8)
 
 // ── Identity, reset and the configuration upload ─────────────────────
 
@@ -451,7 +447,7 @@ fn word_le(b: DevBytes, i: Int) -> Int
 // is invalid, so the link reads once and discards it first.
 pub fn identify<L: BmiLink>(l: L) -> ?DeviceId [hw]
     l.link_wake()
-    let Some(id) = reg_get(l, REG_CHIP_ID) else return None
+    let Some(id) = l.read_reg(REG_CHIP_ID) else return None
     if id != CHIP_ID
         return None
     Some(DeviceId { who: id, rev: None })
@@ -476,12 +472,12 @@ pub fn upload_config<L: BmiLink>(l: L) -> Bool [hw]
         let words = off / 2
         let _ = a.push((words & 0x0F) as u8)
         let _ = a.push((words >> 4) as u8)
-        if not l.link_write(REG_INIT_ADDR, a)
+        if not l.write_regs(REG_INIT_ADDR, a)
             return false
         var d: DevBytes = Vec.new()
         for i in 0..n
             let _ = d.push(BMI270_CONFIG[off + i] as u8)
-        if not l.link_write(REG_INIT_DATA, d)
+        if not l.write_regs(REG_INIT_DATA, d)
             return false
         l.link_wait(NORMAL_GAP_US)
     true
@@ -503,10 +499,10 @@ pub fn verify_config<L: BmiLink>(l: L) -> Int [hw]
         let words = off / 2
         let _ = a.push((words & 0x0F) as u8)
         let _ = a.push((words >> 4) as u8)
-        if not l.link_write(REG_INIT_ADDR, a)
+        if not l.write_regs(REG_INIT_ADDR, a)
             return -1
         var d: DevBytes = Vec.new()
-        if not l.link_read(REG_INIT_DATA, n, var d)
+        if not l.read_regs(REG_INIT_DATA, n, var d)
             return -1
         for i in 0..n
             if (d[i] as Int) != BMI270_CONFIG[off + i]
@@ -517,7 +513,7 @@ pub fn verify_config<L: BmiLink>(l: L) -> Int [hw]
 // part is still starting, 2 to 7 for the errors of section 5.2.33.  `None`
 // when the part does not answer.
 pub fn init_message<L: BmiLink>(l: L) -> ?Int [hw]
-    let Some(s) = reg_get(l, REG_INTERNAL) else return None
+    let Some(s) = l.read_reg(REG_INTERNAL) else return None
     Some(s & 0x0F)
 
 // Brings the part up (section 4.4) and answers 0, or a negative result:
@@ -546,7 +542,7 @@ pub fn init_message<L: BmiLink>(l: L) -> ?Int [hw]
 //     10 ms.  Polling returns as soon as the part is ready.
 pub fn start<L: BmiLink>(l: L) -> Int [hw]
     l.link_wake()
-    let Some(id) = reg_get(l, REG_CHIP_ID) else return START_NO_PART
+    let Some(id) = l.read_reg(REG_CHIP_ID) else return START_NO_PART
     if id != CHIP_ID
         return START_NO_PART
     if not reg_set(l, REG_CMD, CMD_SOFT_RESET)
@@ -627,8 +623,8 @@ pub fn set_power_mode<L: BmiLink>(l: L, mode: PowerMode) -> Bool [hw]
 fn enter_low_power<L: BmiLink>(l: L) -> Bool [hw]
     if not reg_set(l, REG_PWR_CONF, PWR_CONF_APS_OFF)
         return false
-    let Some(ac) = reg_get(l, REG_ACC_CONF) else return false
-    let Some(gc) = reg_get(l, REG_GYR_CONF) else return false
+    let Some(ac) = l.read_reg(REG_ACC_CONF) else return false
+    let Some(gc) = l.read_reg(REG_GYR_CONF) else return false
     var ao = ac & 0x0F
     if ao > 10
         ao = 10
@@ -653,8 +649,8 @@ fn enter_low_power<L: BmiLink>(l: L) -> Bool [hw]
 fn enter_normal<L: BmiLink>(l: L, low_noise: Bool) -> Bool [hw]
     if not reg_set(l, REG_PWR_CONF, PWR_CONF_APS_OFF)
         return false
-    let Some(ac) = reg_get(l, REG_ACC_CONF) else return false
-    let Some(gc) = reg_get(l, REG_GYR_CONF) else return false
+    let Some(ac) = l.read_reg(REG_ACC_CONF) else return false
+    let Some(gc) = l.read_reg(REG_GYR_CONF) else return false
     var ao = ac & 0x0F
     if ao < 5
         ao = 5
@@ -681,7 +677,7 @@ fn enter_normal<L: BmiLink>(l: L, low_noise: Bool) -> Bool [hw]
 
 // The accelerometer range code, or `None`.
 pub fn acc_range_read<L: BmiLink>(l: L) -> ?Int [hw]
-    let Some(v) = reg_get(l, REG_ACC_RANGE) else return None
+    let Some(v) = l.read_reg(REG_ACC_RANGE) else return None
     Some(v & 3)
 
 // Sets the accelerometer range; answers whether the part took it.  The
@@ -691,7 +687,7 @@ pub fn acc_range_write<L: BmiLink>(l: L, r: AccelRange) -> Bool [hw]
 
 // The gyroscope range code, or `None`.
 pub fn gyr_range_read<L: BmiLink>(l: L) -> ?Int [hw]
-    let Some(v) = reg_get(l, REG_GYR_RANGE) else return None
+    let Some(v) = l.read_reg(REG_GYR_RANGE) else return None
     Some(v & 7)
 
 // Sets the gyroscope range; answers whether the part took it.  A range the
@@ -710,14 +706,14 @@ pub fn gyr_range_write_125<L: BmiLink>(l: L) -> Bool [hw]
 
 // The accelerometer output rate in thousandths of a hertz, or -1.
 pub fn acc_rate_mhz<L: BmiLink>(l: L) -> Int [hw]
-    let Some(c) = reg_get(l, REG_ACC_CONF) else return -1
+    let Some(c) = l.read_reg(REG_ACC_CONF) else return -1
     acc_odr_mhz(c & 0x0F)
 
 // Sets the accelerometer rate to the slowest at or above `mhz` that the
 // current filter mode has, keeping the filter bits, and answers the rate
 // taken in thousandths of a hertz, or -1.
 pub fn acc_rate_write<L: BmiLink>(l: L, mhz: Int) -> Int [hw]
-    let Some(c) = reg_get(l, REG_ACC_CONF) else return -1
+    let Some(c) = l.read_reg(REG_ACC_CONF) else return -1
     let code = acc_code_for(mhz, (c & 0x80) != 0)
     if not reg_set(l, REG_ACC_CONF, (c & 0xF0) | code)
         return -1
@@ -725,14 +721,14 @@ pub fn acc_rate_write<L: BmiLink>(l: L, mhz: Int) -> Int [hw]
 
 // The gyroscope output rate in thousandths of a hertz, or -1.
 pub fn gyr_rate_mhz<L: BmiLink>(l: L) -> Int [hw]
-    let Some(c) = reg_get(l, REG_GYR_CONF) else return -1
+    let Some(c) = l.read_reg(REG_GYR_CONF) else return -1
     gyr_odr_mhz(c & 0x0F)
 
 // Sets the gyroscope rate to the slowest at or above `mhz` that the
 // current filter mode has, keeping the filter bits, and answers the rate
 // taken in thousandths of a hertz, or -1.
 pub fn gyr_rate_write<L: BmiLink>(l: L, mhz: Int) -> Int [hw]
-    let Some(c) = reg_get(l, REG_GYR_CONF) else return -1
+    let Some(c) = l.read_reg(REG_GYR_CONF) else return -1
     let code = gyr_code_for(mhz, (c & 0x80) != 0)
     if not reg_set(l, REG_GYR_CONF, (c & 0xF0) | code)
         return -1
@@ -748,21 +744,21 @@ pub fn gyr_rate_write<L: BmiLink>(l: L, mhz: Int) -> Int [hw]
 pub fn accel_sample<L: BmiLink>(l: L) -> ?AccelMilliG [hw]
     let Some(rc) = acc_range_read(l) else return None
     var b: DevBytes = Vec.new()
-    if not l.link_read(REG_DATA_ACC, 6, var b)
+    if not l.read_regs(REG_DATA_ACC, 6, var b)
         return None
-    Some(AccelMilliG { x: accel_mg(word_le(b, 0), rc),
-        y: accel_mg(word_le(b, 2), rc),
-        z: accel_mg(word_le(b, 4), rc) })
+    Some(AccelMilliG { x: accel_mg(bytes.read_u16_le(b, 0), rc),
+        y: accel_mg(bytes.read_u16_le(b, 2), rc),
+        z: accel_mg(bytes.read_u16_le(b, 4), rc) })
 
 // The most recent gyroscope sample in milli-degrees per second.
 pub fn gyro_sample<L: BmiLink>(l: L) -> ?GyroMilliDps [hw]
     let Some(rc) = gyr_range_read(l) else return None
     var b: DevBytes = Vec.new()
-    if not l.link_read(REG_DATA_GYR, 6, var b)
+    if not l.read_regs(REG_DATA_GYR, 6, var b)
         return None
-    Some(GyroMilliDps { x: gyro_mdps(word_le(b, 0), rc),
-        y: gyro_mdps(word_le(b, 2), rc),
-        z: gyro_mdps(word_le(b, 4), rc) })
+    Some(GyroMilliDps { x: gyro_mdps(bytes.read_u16_le(b, 0), rc),
+        y: gyro_mdps(bytes.read_u16_le(b, 2), rc),
+        z: gyro_mdps(bytes.read_u16_le(b, 4), rc) })
 
 // The most recent accelerometer and gyroscope samples, read in one
 // transaction of 12 bytes from DATA_8 so that both describe one instant.
@@ -770,25 +766,25 @@ pub fn gyro_sample<L: BmiLink>(l: L) -> ?GyroMilliDps [hw]
 // to GYR_RANGE.
 pub fn imu_sample<L: BmiLink>(l: L) -> ?ImuSample [hw]
     var r: DevBytes = Vec.new()
-    if not l.link_read(REG_ACC_RANGE, 3, var r)
+    if not l.read_regs(REG_ACC_RANGE, 3, var r)
         return None
     var b: DevBytes = Vec.new()
-    if not l.link_read(REG_DATA_ACC, 12, var b)
+    if not l.read_regs(REG_DATA_ACC, 12, var b)
         return None
     let ar = r[0] as Int & 3
     let gr = r[2] as Int & 7
-    Some(ImuSample { accel: AccelMilliG { x: accel_mg(word_le(b, 0), ar),
-        y: accel_mg(word_le(b, 2), ar),
-        z: accel_mg(word_le(b, 4), ar) },
-    gyro: GyroMilliDps { x: gyro_mdps(word_le(b, 6), gr),
-        y: gyro_mdps(word_le(b, 8), gr),
-        z: gyro_mdps(word_le(b, 10), gr) } })
+    Some(ImuSample { accel: AccelMilliG { x: accel_mg(bytes.read_u16_le(b, 0), ar),
+        y: accel_mg(bytes.read_u16_le(b, 2), ar),
+        z: accel_mg(bytes.read_u16_le(b, 4), ar) },
+    gyro: GyroMilliDps { x: gyro_mdps(bytes.read_u16_le(b, 6), gr),
+        y: gyro_mdps(bytes.read_u16_le(b, 8), gr),
+        z: gyro_mdps(bytes.read_u16_le(b, 10), gr) } })
 
 // STATUS, or `None`.  Bit 7 is the accelerometer's data-ready flag and
 // bit 6 the gyroscope's.  A flag clears when the first data register of
 // its sensor is read.
 pub fn status_read<L: BmiLink>(l: L) -> ?Int [hw]
-    reg_get(l, REG_STATUS)
+    l.read_reg(REG_STATUS)
 
 // Whether the accelerometer has a sample since the last read.
 pub fn accel_ready<L: BmiLink>(l: L) -> Bool [hw]
@@ -806,9 +802,9 @@ pub fn gyro_ready<L: BmiLink>(l: L) -> Bool [hw]
 // 10 ms with the gyroscope in normal mode and every 1.28 s otherwise.
 pub fn temperature<L: BmiLink>(l: L) -> ?Int [hw]
     var b: DevBytes = Vec.new()
-    if not l.link_read(REG_TEMPERATURE, 2, var b)
+    if not l.read_regs(REG_TEMPERATURE, 2, var b)
         return None
-    temp_milli_c(word_le(b, 0))
+    temp_milli_c(bytes.read_u16_le(b, 0))
 
 // The temperature as devices-nv's reading, or `None`.
 pub fn temperature_reading<L: BmiLink>(l: L) -> ?TempMilliC [hw]
@@ -821,7 +817,7 @@ pub fn temperature_reading<L: BmiLink>(l: L) -> ?TempMilliC [hw]
 // through it within 320 ms of the gyroscope being turned on (section
 // 4.12.2).  The register clears when read.
 pub fn error_status<L: BmiLink>(l: L) -> ?Int [hw]
-    reg_get(l, REG_ERR)
+    l.read_reg(REG_ERR)
 
 // ── Interrupt pins ───────────────────────────────────────────────────
 
@@ -864,7 +860,7 @@ pub fn int_latch<L: BmiLink>(l: L, on: Bool) -> Bool [hw]
 // gyroscope data ready, bit 2 error, bit 1 FIFO watermark, bit 0 FIFO
 // full.  The register clears when read.
 pub fn int_status<L: BmiLink>(l: L) -> ?Int [hw]
-    reg_get(l, REG_INT_STATUS1)
+    l.read_reg(REG_INT_STATUS1)
 
 // The level of the interrupt line the wiring names, or -1.
 pub fn irq_level_of<G: GpioOut>(gpio: G, w: DeviceWiring) -> Int [hw]
@@ -891,15 +887,15 @@ pub fn fifo_enable<L: BmiLink>(l: L, acc: Bool, gyr: Bool) -> Bool [hw]
 // The FIFO fill level in bytes, 14 bits, or `None`.
 pub fn fifo_bytes<L: BmiLink>(l: L) -> ?Int [hw]
     var b: DevBytes = Vec.new()
-    if not l.link_read(REG_FIFO_LENGTH, 2, var b)
+    if not l.read_regs(REG_FIFO_LENGTH, 2, var b)
         return None
-    Some(word_le(b, 0) & 0x3FFF)
+    Some(bytes.read_u16_le(b, 0) & 0x3FFF)
 
 // The frame size the FIFO is set to, in bytes: 6 for one sensor, 12 for
 // both, 0 when no sensor is on or the FIFO is in header mode, which this
 // driver does not read.
 pub fn fifo_frame_size<L: BmiLink>(l: L) -> Int [hw]
-    let Some(c) = reg_get(l, REG_FIFO_CFG1) else return 0
+    let Some(c) = l.read_reg(REG_FIFO_CFG1) else return 0
     if (c & 0x10) != 0
         return 0
     var size = 0
@@ -929,7 +925,7 @@ pub fn fifo_frame_count<L: BmiLink>(l: L) -> Int [hw]
 pub fn fifo_read_accel<L: BmiLink>(l: L, var dst: Vec[AccelMilliG; 32]) -> Int [hw]
     dst.clear()
     let size = fifo_frame_size(l)
-    let Some(cfg) = reg_get(l, REG_FIFO_CFG1) else return 0
+    let Some(cfg) = l.read_reg(REG_FIFO_CFG1) else return 0
     if size == 0 or (cfg & 0x40) == 0
         return 0
     let Some(fill) = fifo_bytes(l) else return 0
@@ -947,13 +943,13 @@ pub fn fifo_read_accel<L: BmiLink>(l: L, var dst: Vec[AccelMilliG; 32]) -> Int [
             if take > left
                 take = left
             var b: DevBytes = Vec.new()
-            if not l.link_read(REG_FIFO_DATA, take * size, var b)
+            if not l.read_regs(REG_FIFO_DATA, take * size, var b)
                 return dst.len()
             for f in 0..take
                 let o = f * size + at
-                let _ = dst.push(AccelMilliG { x: accel_mg(word_le(b, o), rc),
-                    y: accel_mg(word_le(b, o + 2), rc),
-                    z: accel_mg(word_le(b, o + 4), rc) })
+                let _ = dst.push(AccelMilliG { x: accel_mg(bytes.read_u16_le(b, o), rc),
+                    y: accel_mg(bytes.read_u16_le(b, o + 2), rc),
+                    z: accel_mg(bytes.read_u16_le(b, o + 4), rc) })
             left = left - take
     dst.len()
 
@@ -983,19 +979,19 @@ pub fn accel_self_test<L: BmiLink>(l: L) -> Int [hw]
         return -1
     l.link_wait(55000)
     var p: DevBytes = Vec.new()
-    if not l.link_read(REG_DATA_ACC, 6, var p)
+    if not l.read_regs(REG_DATA_ACC, 6, var p)
         return -1
     if not reg_set(l, REG_ACC_ST, 0x09)
         return -1
     l.link_wait(55000)
     var n: DevBytes = Vec.new()
-    if not l.link_read(REG_DATA_ACC, 6, var n)
+    if not l.read_regs(REG_DATA_ACC, 6, var n)
         return -1
     if not reg_set(l, REG_ACC_ST, 0x00)
         return -1
-    let dx = accel_mg(word_le(p, 0), 3) - accel_mg(word_le(n, 0), 3)
-    let dy = accel_mg(word_le(p, 2), 3) - accel_mg(word_le(n, 2), 3)
-    let dz = accel_mg(word_le(p, 4), 3) - accel_mg(word_le(n, 4), 3)
+    let dx = accel_mg(bytes.read_u16_le(p, 0), 3) - accel_mg(bytes.read_u16_le(n, 0), 3)
+    let dy = accel_mg(bytes.read_u16_le(p, 2), 3) - accel_mg(bytes.read_u16_le(n, 2), 3)
+    let dz = accel_mg(bytes.read_u16_le(p, 4), 3) - accel_mg(bytes.read_u16_le(n, 4), 3)
     var mask = 0
     if dx <= 16000
         mask = mask | 1
@@ -1024,7 +1020,7 @@ pub fn gyro_self_test<L: BmiLink>(l: L) -> Int [hw]
     let _ = g.push(0x00 as u8)
     if not reg_set(l, REG_FEAT_PAGE, 1)
         return -1
-    if not l.link_write(REG_FEATURES + 2, g)
+    if not l.write_regs(REG_FEATURES + 2, g)
         return -1
     l.link_wait(WRITE_GAP_US)
     if not reg_set(l, REG_FEAT_PAGE, 0)
@@ -1035,7 +1031,7 @@ pub fn gyro_self_test<L: BmiLink>(l: L) -> Int [hw]
     var axes = 0
     for _k in 0..200
         if not done
-            let Some(s) = reg_get(l, REG_GYR_ST) else return -1
+            let Some(s) = l.read_reg(REG_GYR_ST) else return -1
             if (s & 0x01) != 0
                 done = true
                 axes = s
@@ -1046,7 +1042,7 @@ pub fn gyro_self_test<L: BmiLink>(l: L) -> Int [hw]
     // GYR_GAIN_STATUS is at 0x38 on feature page 0; its bits 5 to 3 are
     // the status of the command.
     var st: DevBytes = Vec.new()
-    if not l.link_read(REG_FEATURES + 8, 2, var st)
+    if not l.read_regs(REG_FEATURES + 8, 2, var st)
         return -1
     if ((st[0] as Int >> 3) & 7) != 0
         return -3

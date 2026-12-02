@@ -31,7 +31,7 @@
 
 use std.test
 use embedded_hal.{ I2cBus, SpiBus, GpioOut, Timer, BoardI2c, BoardSpi, BoardGpio }
-use dev_bus.{ DeviceWiring, DevBytes }
+use dev_bus.{ DeviceWiring, DevBytes, RegPort }
 use dev_accel.{ AccelMilliG, AccelRange, Accelerometer }
 use dev_gyro.{ GyroRange, Gyroscope }
 use dev_imu.{ Imu }
@@ -422,13 +422,19 @@ struct I2cTestLink
     timer: FakeTimer
     w: DeviceWiring
 
-impl BmiLink for I2cTestLink
-    fn link_read(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
+impl RegPort for I2cTestLink
+    fn read_regs(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
         bmi270.i2c_read(self.bus, self.w, reg, n, var dst)
 
-    fn link_write(self, reg: Int, src: DevBytes) -> Bool [hw]
+    fn write_reg(self, reg: Int, v: Int) -> Bool [hw]
+        var b: DevBytes = Vec.new()
+        let _ = b.push((v & 0xFF) as u8)
+        self.write_regs(reg, b)
+
+    fn write_regs(self, reg: Int, src: DevBytes) -> Bool [hw]
         bmi270.i2c_write(self.bus, self.w, reg, src)
 
+impl BmiLink for I2cTestLink
     fn link_wait(self, us: Int) [hw]
         self.timer.delay_us(us)
 
@@ -444,13 +450,19 @@ struct SpiTestLink
     timer: FakeTimer
     w: DeviceWiring
 
-impl BmiLink for SpiTestLink
-    fn link_read(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
+impl RegPort for SpiTestLink
+    fn read_regs(self, reg: Int, n: Int, var dst: DevBytes) -> Bool [hw]
         bmi270.spi_read(self.bus, self.pins, self.w, reg, n, var dst)
 
-    fn link_write(self, reg: Int, src: DevBytes) -> Bool [hw]
+    fn write_reg(self, reg: Int, v: Int) -> Bool [hw]
+        var b: DevBytes = Vec.new()
+        let _ = b.push((v & 0xFF) as u8)
+        self.write_regs(reg, b)
+
+    fn write_regs(self, reg: Int, src: DevBytes) -> Bool [hw]
         bmi270.spi_write(self.bus, self.pins, self.w, reg, src)
 
+impl BmiLink for SpiTestLink
     fn link_wait(self, us: Int) [hw]
         self.timer.delay_us(us)
 
@@ -794,13 +806,13 @@ fn test_a_second_write_inside_450_us_is_dropped_by_the_part() [io, hw]
     let l = i2c_link(c)
     var one: DevBytes = Vec.new()
     let _ = one.push(0x03 as u8)
-    test.assert(l.link_write(0x41, one))
+    test.assert(l.write_regs(0x41, one))
     l.link_wait(100)
-    test.assert(l.link_write(0x43, one))
+    test.assert(l.write_regs(0x43, one))
     test.assert_eq(at(c.st, K_VIOLATIONS), 1)
     test.assert_eq(at(c.regs, 0x43), 0)
     l.link_wait(450)
-    test.assert(l.link_write(0x43, one))
+    test.assert(l.write_regs(0x43, one))
     test.assert_eq(at(c.regs, 0x43), 3)
 
 @test
@@ -1309,17 +1321,17 @@ fn test_an_spi_read_has_bit_7_set_and_drops_the_dummy_byte() [io, hw]
     let l = spi_link(c)
     // The first read is invalid and wakes the interface.
     var junk: DevBytes = Vec.new()
-    test.assert(l.link_read(0x00, 1, var junk))
+    test.assert(l.read_regs(0x00, 1, var junk))
     test.assert_eq(junk[0] as Int, 0xFF)
     // Then a read is the dummy byte and the register: CHIP_ID reads 0x24.
     var b: DevBytes = Vec.new()
-    test.assert(l.link_read(0x00, 1, var b))
+    test.assert(l.read_regs(0x00, 1, var b))
     test.assert_eq(b.len(), 1)
     test.assert_eq(b[0] as Int, 0x24)
     // A longer read keeps the order: the registers 0x0C to 0x0F.
     put16(c, 0x0C, 0x1234)
     put16(c, 0x0E, 0x5678)
-    test.assert(l.link_read(0x0C, 4, var b))
+    test.assert(l.read_regs(0x0C, 4, var b))
     test.assert_eq(b.len(), 4)
     test.assert_eq(b[0] as Int, 0x34)
     test.assert_eq(b[3] as Int, 0x56)
@@ -1332,15 +1344,15 @@ fn test_an_spi_write_has_bit_7_clear() [io, hw]
     var one: DevBytes = Vec.new()
     let _ = one.push(0x03 as u8)
     // The address byte is the register with bit 7 clear whatever was asked.
-    test.assert(l.link_write(0x80 | 0x41, one))
+    test.assert(l.write_regs(0x80 | 0x41, one))
     test.assert_eq(at(c.regs, 0x41), 3)
     // 31 bytes is the most a frame holds, 32 is refused.
     var many: DevBytes = Vec.new()
     for i in 0..31
         let _ = many.push(i as u8)
-    test.assert(l.link_write(0x2E, many))
+    test.assert(l.write_regs(0x2E, many))
     let _ = many.push(0 as u8)
-    test.assert(not l.link_write(0x2E, many))
+    test.assert(not l.write_regs(0x2E, many))
 
 @test
 fn test_the_part_ignores_spi_writes_before_the_first_read() [io, hw]
@@ -1348,10 +1360,10 @@ fn test_the_part_ignores_spi_writes_before_the_first_read() [io, hw]
     let l = spi_link(c)
     var one: DevBytes = Vec.new()
     let _ = one.push(0x03 as u8)
-    test.assert(l.link_write(0x41, one))
+    test.assert(l.write_regs(0x41, one))
     test.assert_eq(at(c.regs, 0x41), 0x02)
     l.link_wake()
-    test.assert(l.link_write(0x41, one))
+    test.assert(l.write_regs(0x41, one))
     test.assert_eq(at(c.regs, 0x41), 0x03)
 
 @test
@@ -1516,6 +1528,8 @@ fn test_each_step_of_the_start_and_the_self_tests_can_fail_alone() [io, hw]
 fn test_a_register_is_read_alone() [io, hw]
     let c = new_chip(false)
     let l = i2c_link(c)
-    test.assert_eq(bmi270.reg_get(l, 0x00) ?? -1, 0x24)
-    test.assert_eq(bmi270.reg_get(l, 0x7C) ?? -1, 0x03)
+    test.assert_eq(l.read_reg(0x00) ?? -1, 0x24)
+    test.assert_eq(l.read_reg(0x7C) ?? -1, 0x03)
+    test.assert(absent_link(c).read_reg(0x00) == None)
+    test.assert_eq(bmi270.reg_get(l, 0x00), l.read_reg(0x00))
     test.assert(bmi270.reg_get(absent_link(c), 0x00) == None)

@@ -1,6 +1,6 @@
 [package]
 name        = "bmi270-nv"
-version     = "0.2.1"
+version     = "0.3.0"
 description = "A driver for Bosch Sensortec's BMI270 six-axis IMU on an I2C or an SPI bus: the configuration-file upload at power-up, the power modes, the accelerometer in milli-g and the gyroscope in milli-degrees per second at the range and rate set, the paired sample, the data-ready interrupts, the FIFO, the temperature and the self-tests, as devices-nv's Accelerometer, Gyroscope, Imu, Thermometer and Identifiable."
 license     = "Apache-2.0 AND BSD-3-Clause"
 stability   = "experimental"
